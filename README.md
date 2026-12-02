@@ -75,10 +75,12 @@ python -m pip_audit --strict --disable-pip --require-hashes -r app/requirements-
 ```
 
 CI runs conversion/security regression tests and a dependency audit before
-publishing, including a container scan that fails on high or critical vulnerabilities. A separate workflow checks Python 3.13 and 3.14 and the container on
+publishing, including a container scan that fails on high or critical vulnerabilities
+except the narrowly scoped, documented findings in `.grype.yaml`. A separate workflow checks Python 3.13 and 3.14 and the container on
 pull requests and weekly. Scheduled and manually triggered security runs also
 scan the published `latest` image for both AMD64 and ARM64, independently of the
-fresh build. Published-image scans fail on high or critical findings and log the
+fresh build. Published-image scans apply the same exceptions, fail on other high or critical
+findings, and log the
 scanned digests. They do not publish images or create update pull requests.
 Dependency updates are managed manually using the
 commands above.
@@ -108,7 +110,8 @@ at the proxy. Optionally set `TRUSTED_HOSTS` to a comma-separated host allowlist
 such as `lyrics.example.org,localhost` (without URL schemes or ports).
 
 Fresh builds pull the current Python 3.14 Alpine base and apply Alpine package
-updates. Builds require Python 3.14.10 or newer. After publishing a rebuilt image,
+updates. Builds require Python 3.14.10 or newer and zlib 1.4 or newer.
+After publishing a rebuilt image,
 existing containers only receive the changes after pulling and recreating them:
 
 ```sh
@@ -120,3 +123,94 @@ Pip is explicitly pinned with a wheel hash in `app/requirements-pip.txt`, upgrad
 before dependency installation in container builds and CI, and included in the
 dependency audit. Keep this file current along with the runtime lockfile. New or existing virtual environments must run the pip bootstrap command above.
 Use Python 3.13 or 3.14 for this project.
+
+### Manual security verification
+
+Run these commands from the repository root. Local Python checks and container
+checks cover different components: a passing Python dependency scan does not
+clear the Python interpreter or OS libraries inside an image.
+
+1. Prepare the local environment. If `.venv` does not exist, create it with
+   `uv venv --python 3.14 --seed .venv` first. Check the Python patch version as well as
+   its minor version; an existing environment is not upgraded by editing `.snyk`.
+
+   ```sh
+   .venv/bin/python --version
+   .venv/bin/python -m pip install --upgrade --require-hashes -r app/requirements-pip.txt
+   .venv/bin/python -m pip install --require-hashes -r app/requirements.txt
+   .venv/bin/python -m pip check
+   .venv/bin/python -m unittest discover -s tests -v
+   ```
+
+2. Check application code and Python dependencies with the installed Snyk CLI.
+   If authentication returns HTTP 401, run `snyk auth` and finish browser sign-in.
+   `--command` selects the populated local environment; the language setting in
+   `app/.snyk` selects Python for hosted repository scans.
+
+   ```sh
+   snyk code test
+   snyk test --all-projects --command=.venv/bin/python
+   snyk test --file=app/requirements-pip.txt --package-manager=pip --command=.venv/bin/python
+   ```
+
+   For an independent advisory check without adding audit-tool dependencies to
+   the application's environment:
+
+   ```sh
+   uv tool run --from pip-audit==2.10.1 pip-audit --strict --disable-pip --require-hashes -r app/requirements-pip.txt -r app/requirements.txt
+   ```
+
+3. Scan the published image with Podman. On macOS, use `podman info` to check the
+   VM and run `podman machine start` if it is stopped. The scanner image below
+   matches the pin in the security workflow; update both when updating Grype.
+   Repeat the pull/export/scan commands with `scan_arch=amd64` and
+   `scan_arch=arm64`. The exported image is scanned without executing its code,
+   so cross-architecture scanning does not need CPU emulation.
+
+   ```sh
+   image=ghcr.io/onehopeatl/songselect_lyric_converter:latest
+   scanner_image=docker.io/anchore/grype@sha256:6b06708b036f74b2cd70e94b706b4586af96d1932e6ac46255940b2e39dd44a9
+   scan_dir=$(mktemp -d)
+   scan_arch=arm64
+   podman pull --platform="linux/$scan_arch" "$image"
+   podman image inspect "$image" --format '{{.Architecture}} {{json .RepoDigests}}'
+   podman save --format docker-archive -o "$scan_dir/image.tar" "$image"
+   podman run --rm -v "$scan_dir:/scan:ro" -v "$PWD/.grype.yaml:/scan-policy.yaml:ro" "$scanner_image" docker-archive:/scan/image.tar --config /scan-policy.yaml --fail-on high --show-suppressed
+   ```
+
+   Record the scanned digest: `latest` can change, and pulling a new image does
+   not update an already-running container. In the GitHub workflow, Docker's
+   export must also specify `--platform` to match the selected pull platform.
+
+4. Compare the published image with a fresh build. `--pull=always` refreshes the
+   base, and `--no-cache` reruns the existing Alpine package-upgrade step.
+
+   ```sh
+   podman build --pull=always --no-cache -t localhost/ohc-lyrics-check .
+   podman run --rm --read-only --tmpfs /tmp:size=128m,mode=1777 --cap-drop ALL --security-opt no-new-privileges -v "$PWD/tests:/tests:ro" localhost/ohc-lyrics-check python /tests/smoke_container.py
+   podman save --format docker-archive -o "$scan_dir/image.tar" localhost/ohc-lyrics-check
+   podman run --rm -v "$scan_dir:/scan:ro" -v "$PWD/.grype.yaml:/scan-policy.yaml:ro" "$scanner_image" docker-archive:/scan/image.tar --config /scan-policy.yaml --fail-on high --show-suppressed
+   ```
+
+   A passing smoke test confirms conversion works with the runtime hardening;
+   it does not replace the vulnerability scan. Review each reported component,
+   installed/fixed version, vendor advisory, and whether the affected feature
+   is used. Grype exit code 2 with a completed report means findings met the
+   configured severity threshold. Pull, export, authentication, or database
+   download errors mean the check did not complete. Do not interpret either
+   kind of failure as a clean scan.
+
+In GitHub Actions, inspect the first failed step in each job. The `check` matrix
+covers Python packages and tests, `container` covers a fresh build, and
+`published-container` covers the registry image. Fixes to the published image
+require publishing a rebuilt image and recreating the deployed container.
+
+The scan policy in `.grype.yaml` documents four unreachable High SQLite findings
+reviewed on 2026-11-10. Each exception matches one CVE and only the Alpine
+`sqlite-libs` package at version `3.53.4-r0`. The converter has no database code;
+the affected features are the absent SQLite CLI, changeset APIs, and FTS5. These
+are accepted exceptions, not patched vulnerabilities. Reassess them when SQLite
+changes or database functionality is added. Other SQLite findings and new CVEs
+remain subject to the normal scan policy. `--show-suppressed` keeps exceptions
+visible in scan output; omit `--config /scan-policy.yaml` to scan without this
+policy inside the scanner container.
