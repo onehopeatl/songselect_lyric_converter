@@ -28,3 +28,10 @@ ignore:
       name: sqlite-libs
       version: 3.53.4-r0
       type: apk
+  # Remove after alpine ships Python 3.14.11
+  - vulnerability: CVE-2026-119170
+    reason: Python 3.14.10 hashlib regression requires OpenSSL FIPS mode, which is disabled in the converter image.
+    package:
+      name: python
+      version: 3.14.10
+      type: binary
